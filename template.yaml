@@ -1,0 +1,190 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  Sender:
+    Type: String
+    Description: Exact email address verified in SES in this region
+    AllowedPattern: '[^@ ]+@[^@ ]+[.][^@ ]+'
+  Bucket:
+    Type: String
+Resources:
+  Profiles:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: name, AttributeType: S}
+        - {AttributeName: mailStatus, AttributeType: S}
+      GlobalSecondaryIndexes:
+        - IndexName: EmailSchedules
+          KeySchema:
+            - {AttributeName: mailStatus, KeyType: HASH}
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [scheduled]
+      KeySchema:
+        - {AttributeName: name, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: expiresAt, Enabled: true}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: Journal
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !GetAtt Profiles.Arn
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt Activity.Arn
+  VerificationPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolTier: LITE
+      UsernameAttributes: [email]
+      UsernameConfiguration: {CaseSensitive: false}
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - {Name: admin_only, Priority: 1}
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: CosmoCare Log verification code
+        EmailMessage: 'Your CosmoCare Log registration code is {####}. Enter it only on the registration page. Ignore this message if you did not request it.'
+  VerificationClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref VerificationPool
+      GenerateSecret: true
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+  Web:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket: !Ref Bucket
+        S3Key: cosmocare-web35.zip
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt Role.Arn
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          ACTIVITY: !Ref Activity
+          CLIENT_ID: !Ref VerificationClient
+          CLIENT_SECRET: !GetAtt VerificationClient.ClientSecret
+          TABLE: !Ref Profiles
+  Website:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Web.Arn
+      AuthType: NONE
+  UrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Web
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: NONE
+      Principal: '*'
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Web
+      Action: lambda:InvokeFunction
+      InvokedViaFunctionUrl: true
+      Principal: '*'
+  Activity:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: account, AttributeType: S}
+        - {AttributeName: eventId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: account, KeyType: HASH}
+        - {AttributeName: eventId, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expiresAt, Enabled: true}
+  MailRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ScheduledEmail
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub '${Profiles.Arn}/index/EmailSchedules'
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt Profiles.Arn
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt Profiles.Arn
+                Condition:
+                  'ForAllValues:StringLike':
+                    dynamodb:LeadingKeys: ['delivery:*']
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: !Sub 'arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+                Condition:
+                  StringEqualsIgnoreCase:
+                    ses:FromAddress: !Ref Sender
+  Mailer:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket: !Ref Bucket
+        S3Key: cosmocare-mailer31.zip
+      Runtime: python3.12
+      Handler: mailer.handler
+      Role: !GetAtt MailRole.Arn
+      Timeout: 55
+      MemorySize: 256
+      Environment:
+        Variables:
+          SENDER: !Ref Sender
+          TABLE: !Ref Profiles
+          SITE: !GetAtt Website.FunctionUrl
+  EveryMinute:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt Mailer.Arn
+          Id: Reminder
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 180
+            MaximumRetryAttempts: 1
+  AllowSchedule:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Mailer
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EveryMinute.Arn
+Outputs:
+  AccountActivityTable:
+    Value: !Ref Activity
+  Link:
+    Value: !GetAtt Website.FunctionUrl

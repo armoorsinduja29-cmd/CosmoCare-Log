@@ -1,0 +1,10 @@
+.env*
+.aws/
+.venv/
+__pycache__/
+*.pyc
+*.zip
+*.pem
+*.key
+*.csv
+dist/
